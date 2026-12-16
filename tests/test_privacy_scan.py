@@ -454,6 +454,27 @@ class ReviewRegressions(Base):
         self.assertEqual(code, 1, out)
         self.assertIn("(binary)", out)
 
+    def test_merged_binary_whose_name_has_a_leading_or_trailing_space(self):
+        for name in (" lead.dat", "trail.dat "):
+            self.r.git("checkout", "-q", "-B", "side", self.base)
+            self.r.commit({"s-%d.txt" % len(name): "s\n"})
+            self.r.git("checkout", "-q", "-B", "work", self.base)
+            self.r.commit({"m.txt": "m\n"})
+            self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+            with open(os.path.join(self.r.dir, name), "wb") as fh:
+                fh.write(b"\x7fELF\0\0/home/alyx/build\0")
+            self.r.git("add", name)
+            self.r.git("commit", "-q", "-m", "merge")
+            code, out = self.r.scan("--commit", "HEAD")
+            self.assertEqual(code, 1, repr(name) + out)
+            self.assertIn("(binary)", out)
+
+    def test_text_file_whose_name_has_spaces(self):
+        self.r.commit({" a b .txt": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn(" a b .txt:1", out)
+
     def test_quoted_name_in_an_ordinary_commit(self):
         self.r.commit({'say "hi".txt': "/home/alyx/x\n"})
         code, out = self.r.scan("--commit", "HEAD")
@@ -540,20 +561,25 @@ class PrePush(Base):
         self.assertEqual(self.r.git("rev-parse", "origin/main"), self.r.git("rev-parse", "main"))
 
     def test_push_url_is_the_remote_that_gets_asked(self):
-        """pushurl differs from url: the fetch side is empty, the push side is not."""
-        empty = tempfile.TemporaryDirectory()
-        self.addCleanup(empty.cleanup)
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", empty.name], check=True)
-        self.r.commit({"f.txt": "/home/alyx/x\n"})
+        """pushurl differs from url. The fetch side still holds a commit that
+        was scrubbed from the push side; asking the fetch side would call it
+        published and let it through."""
+        fetch_side = tempfile.TemporaryDirectory()
+        self.addCleanup(fetch_side.cleanup)
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
         self.r.git("push", "-q", "origin", "main")
+        subprocess.run(["git", "clone", "-q", "--bare", self._rt.name, fetch_side.name], check=True)
         subprocess.run(["git", "-C", self._rt.name, "update-ref", "refs/heads/main", self.base], check=True)
-        self.r.git("remote", "set-url", "origin", empty.name)
+        self.r.git("remote", "set-url", "origin", fetch_side.name)
         self.r.git("remote", "set-url", "--push", "origin", self._rt.name)
         self.r.git("checkout", "-q", "-b", "topic")
         tip = self.r.commit({"g.txt": "fine\n"})
         line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)      # asks the fetch side
+        self.assertEqual(code, 0, out)
         code, out = self.r.scan("--pre-push", "origin", "--push-url", self._rt.name, stdin=line)
-        self.assertEqual(code, 1, out)      # the scrubbed commit is not on the push side
+        self.assertEqual(code, 1, out)
+        self.assertIn(dirty[:9], out)
 
     def test_hostile_ref_name_cannot_reach_the_fetch_command_line(self):
         """A remote may advertise any bytes as a ref name. One that reads as a
@@ -576,6 +602,24 @@ class PrePush(Base):
             mod.remote_git = real
         self.assertEqual(sorted(got), ["refs/heads/+y", "refs/heads/feature/x", "refs/heads/main", "refs/tags/v1.0"])
         self.assertFalse(mod.valid_ref("refs/heads/x:refs/heads/main"))
+        # Agrees with git itself on what a ref name is.
+        for ref in ("refs/heads/main", "refs/heads/a.b", "refs/heads/-x", "refs/heads/a@b", "refs/tags/v1.0-rc.1",
+                    "refs/heads/a..b", "refs/heads/a.lock", "refs/heads/.a", "refs/heads/a/", "refs/heads/a//b",
+                    "refs/heads/a@{b", "refs/heads/a b", "refs/heads/a~1", "refs/heads/a.", "refs/heads/a\\b"):
+            git_says = subprocess.call(["git", "check-ref-format", ref], stderr=subprocess.DEVNULL) == 0
+            self.assertEqual(mod.valid_ref(ref), git_says, ref)
+
+    def test_credentials_in_a_push_url_are_not_printed(self):
+        self._other_clone_pushes({"e.txt": "fine\n"})
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_scan", SCAN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.re.sub(r"://[^/@\s]+@", "://", "https://user:s3cret@example.org/o/r.git"),
+                         "https://example.org/o/r.git")
 
     def test_unreachable_remote_falls_back_to_tracking_refs(self):
         self.r.git("checkout", "-q", "-b", "topic")

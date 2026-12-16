@@ -126,8 +126,8 @@ _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 3
 
 def unquote_path(name):
     """A path as git prints it in a diff header: quoted C-style when it holds a
-    quote, a backslash or a control character. Returns the real path."""
-    name = name.strip()
+    quote, a backslash or a control character. Returns the real path, spaces
+    at either end included (they are part of the name)."""
     if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
         return name
     raw, out, i = name[1:-1].encode("utf-8", "surrogateescape"), bytearray(), 0
@@ -235,7 +235,10 @@ class Scanner:
     @staticmethod
     def _new_path(raw):
         """Path from a '+++ b/path' header line; None for a deletion."""
-        name = unquote_path(raw[4:].decode("utf-8", "replace"))
+        name = raw[4:].decode("utf-8", "replace")
+        if name.endswith("\t"):
+            name = name[:-1]                  # git appends a tab to names with spaces
+        name = unquote_path(name)
         if name == "/dev/null":
             return None
         return name[2:] if name[:2] in ("b/", "w/", "i/") else name
@@ -425,6 +428,7 @@ class Scanner:
         remote they still vouch for the old commits, and a push from a stale
         clone would put those back unscanned."""
         target = url or remote
+        target_shown = re.sub(r"://[^/@\s]+@", "://", target)    # never print credentials
         todo = []
         for line in lines:
             parts = line.split()
@@ -456,7 +460,7 @@ class Scanner:
                         raise GitError(
                             "%s holds commits this clone does not have, so what this push would "
                             "newly publish cannot be worked out. Run `git fetch %s` and push again."
-                            % (target, target))
+                            % (target_shown, target_shown))
                 published = sorted({sha for sha in refs.values() if have_commit(sha)})
         total = 0
         for lsha, rsha in todo:
@@ -505,13 +509,14 @@ def remote_refs(target):
     return refs
 
 
+_BAD_REF = re.compile(r"[:*?\[\\^~\s\x00-\x1f\x7f]|\.\.|@\{|//|/\.|\.lock(/|$)|[/.]$")
+
+
 def valid_ref(ref):
-    """A real, fully qualified ref name: nothing git would read as a refspec
-    (":"), a pattern ("*"), a revision expression or an option."""
-    if not ref.startswith("refs/") or re.search(r"[:*?\[\\^~\s\x00-\x1f\x7f]", ref) or ".." in ref:
-        return False
-    return subprocess.call(("git", "check-ref-format", ref),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    """A real, fully qualified ref name (the rules of git-check-ref-format):
+    nothing git would read as a refspec (":"), a pattern ("*"), a revision
+    expression or an option."""
+    return ref.startswith("refs/") and len(ref) < 1024 and not _BAD_REF.search(ref)
 
 
 def load_allow_globs(rev=None):
