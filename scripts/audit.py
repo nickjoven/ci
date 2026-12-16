@@ -112,6 +112,9 @@ def workflow_state(repo):
     if not isinstance(data, list) or not data:
         return "none", []
     names = sorted(x["name"] for x in data)
+    # The privacy stub is not CI: a repo that carries only it is still uncovered.
+    if all(n == "privacy.yml" for n in names):
+        return "none", names
     stub = gh_json("api", f"repos/{OWNER}/{repo}/contents/{WORKFLOW_PATH}")
     if isinstance(stub, dict) and stub.get("content"):
         try:

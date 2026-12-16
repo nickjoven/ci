@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""privacy_scan: refuse identifying details before they are published.
+
+One rule set, two callers: the reusable workflow in this repository
+(.github/workflows/privacy.yml) and a local pre-push hook. The hook is the
+real guard, because a push to a public repository is already published by the
+time CI sees it (the pull-request ref keeps every pushed commit for good). CI
+is the backstop that keeps a miss out of the default branch.
+
+What it looks for, in added lines, commit messages and commit identities:
+
+  home-path         an absolute home directory with a real-looking user name
+  windows-home      the Windows and WSL spellings of the same
+  agent-scratch     per-session scratch and transcript paths of coding agents
+  machine-identity  addresses at a .localdomain or .local host (unset git identity)
+  tailnet           addresses in the CGNAT range and tailnet DNS names
+  denylist          literal tokens supplied at run time, never stored here
+  lan-address       RFC 1918 192.168.x.x addresses          (warning only)
+  session-id        a UUID labelled as a session id         (warning only)
+
+It scans commit by commit, not just the net diff: a detail added in one commit
+and removed in the next is still published with the history.
+
+Modes (combine freely):
+  --commits <rev-list args>   each non-merge commit: added lines, message, identity
+  --commit SHA                one commit, the same way
+  --net BASE HEAD             added lines of the net diff (three-dot, merge base)
+  --tree [REV]                every blob in REV (default HEAD), binaries included
+  --staged                    added lines in the index (pre-commit)
+  --pre-push REMOTE           read pre-push ref lines on stdin, scan what is new
+
+Escapes, both visible in review:
+  a line containing  privacy:allow  is skipped
+  .privacy-allow at the repository root lists path globs exempt from content
+  scanning (commit messages and identities are never exempt)
+
+Exit status: 0 clean (warnings do not fail), 1 findings, 2 usage or git error.
+Python 3.8+, standard library only.
+"""
+import argparse
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+
+ZERO = "0" * 40
+MAX_BLOB = 20 * 1024 * 1024
+PRAGMA = "privacy:allow"
+
+# Names that stand for "some user" in documentation and container images.
+PLACEHOLDERS = {
+    "user", "username", "usr", "you", "me", "name", "yourname", "myname",
+    "someone", "somebody", "example", "alice", "bob", "carol", "jane", "john",
+    "foo", "bar", "dev", "developer", "admin", "root", "runner", "runneradmin",
+    "ubuntu", "debian", "ec2-user", "pi", "vscode", "codespace", "node", "app",
+    "git", "docker", "builder", "build", "nonroot", "nobody", "linuxbrew",
+    "circleci", "travis", "work", "shared", "public", "default", "guest",
+    "test", "tester", "demo", "x", "xxx", "u",
+}
+ROUTE_SUFFIX = re.compile(
+    r"\.(html?|js|jsx|ts|tsx|css|php|json|md|txt|png|jpe?g|svg|gif|xml|ya?ml)$", re.I
+)
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+MACHINE_DOMAIN = r"(?:localdomain|local|lan|internal|home\.arpa)"
+
+# (rule id, level, pattern, True when group 1 is a user name to vet)
+RULES = [
+    ("home-path", "block",
+     re.compile(r"(?<![A-Za-z0-9_.$}~])/(?:home|Users)/([A-Za-z0-9._-]+)"), True),
+    ("windows-home", "block",
+     re.compile(r"(?:\b[A-Za-z]:\\{1,2}Users\\{1,2}|/mnt/[a-z]/Users/)([A-Za-z0-9._-]+)"), True),
+    ("agent-scratch", "block",
+     re.compile(r"/tmp/claude-[0-9]+|\.claude/projects/-[A-Za-z0-9-]+"), False),
+    # In content only the unmistakable default (an address at a .localdomain
+    # host) is refused: fixtures legitimately use made-up .local addresses. Commit
+    # identities get the stricter check in check_email().
+    ("machine-identity", "block",
+     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.localdomain\b"), False),
+    ("tailnet", "block",
+     re.compile(r"(?<![0-9.])100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])"
+                r"|\b[a-z0-9-]+\.ts\.net\b"), False),
+    ("lan-address", "warn",
+     re.compile(r"(?<![0-9.])192\.168\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])"), False),
+    ("session-id", "warn",
+     re.compile(r"session[_ -]?id[\"' :=]{1,4}" + UUID, re.I), False),
+]
+
+BOT_EMAILS = {"noreply@github.com", "noreply@anthropic.com"}
+NOREPLY_SUFFIX = "@users.noreply.github.com"
+
+
+class GitError(Exception):
+    pass
+
+
+def git(*args, check=True, stdin=None):
+    """Run git, return stdout as bytes."""
+    proc = subprocess.run(
+        ("git", "-c", "core.quotePath=false") + args,
+        input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if check and proc.returncode != 0:
+        raise GitError("git %s: %s" % (" ".join(args), proc.stderr.decode("utf-8", "replace").strip()))
+    return proc.stdout
+
+
+def have_commit(sha):
+    return subprocess.call(("git", "cat-file", "-e", sha + "^{commit}"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def placeholder(name):
+    low = name.lower().strip(".")
+    return (
+        not low
+        or low in PLACEHOLDERS
+        or low.startswith("your")
+        or bool(ROUTE_SUFFIX.search(low))
+    )
+
+
+class Scanner:
+    def __init__(self, tokens=(), allow_globs=(), require_noreply=False, allow_emails=()):
+        self.findings = []          # (level, rule, where, excerpt)
+        self._seen = set()
+        self.allow_globs = list(allow_globs)
+        self.require_noreply = require_noreply
+        self.allow_emails = {e.lower() for e in allow_emails} | BOT_EMAILS
+        toks = sorted({t.strip() for t in tokens if len(t.strip()) >= 3}, key=len, reverse=True)
+        self.deny = re.compile("|".join(re.escape(t) for t in toks), re.I) if toks else None
+
+    # -- reporting ---------------------------------------------------------
+    def add(self, level, rule, where, excerpt, key=None):
+        k = (rule, key if key is not None else where, excerpt)
+        if k in self._seen:
+            return
+        self._seen.add(k)
+        self.findings.append((level, rule, where, excerpt))
+
+    def blocked(self):
+        return [f for f in self.findings if f[0] == "block"]
+
+    # -- text --------------------------------------------------------------
+    def scan_line(self, line, where, key=None):
+        if PRAGMA in line:
+            return
+        for rule, level, pat, vet in RULES:
+            for m in pat.finditer(line):
+                if vet and placeholder(m.group(1)):
+                    continue
+                self.add(level, rule, where, m.group(0)[:80], key)
+        if self.deny is not None and self.deny.search(line):
+            # Never echo a denylisted token: CI logs of a public repo are public.
+            self.add("block", "denylist", where, "<denylisted token>", key)
+
+    def path_exempt(self, path):
+        return any(fnmatch.fnmatchcase(path, g) for g in self.allow_globs)
+
+    def scan_blob(self, data, label):
+        """Whole file. Binary data is scanned too (build artefacts embed paths)."""
+        binary = b"\0" in data[:8192]
+        text = data.decode("latin-1" if binary else "utf-8", "replace")
+        if binary:
+            # No meaningful line numbers; report once per distinct match.
+            for chunk in re.split(r"[\0\n]", text):
+                if chunk:
+                    self.scan_line(chunk, "%s (binary)" % label, key=label)
+            return
+        for n, line in enumerate(text.split("\n"), 1):
+            self.scan_line(line, "%s:%d" % (label, n), key=(label, line))
+
+    def scan_patch(self, patch, origin=""):
+        """Added lines of a unified diff produced with -U0."""
+        path, header, lineno = None, False, 0
+        for raw in patch.split(b"\n"):
+            if raw.startswith(b"diff --git "):
+                path, header = None, True
+                continue
+            if header and raw.startswith(b"+++ "):
+                name = raw[4:].decode("utf-8", "replace").strip()
+                if name.startswith('"') and name.endswith('"'):
+                    name = name[1:-1]
+                path = None if name == "/dev/null" else name[2:] if name[:2] in ("b/", "w/", "i/") else name
+                continue
+            if raw.startswith(b"@@ "):
+                header = False
+                m = re.match(rb"@@ -\S+ \+(\d+)", raw)
+                lineno = int(m.group(1)) if m else 0
+                continue
+            if header or path is None:
+                continue
+            if raw.startswith(b"+"):
+                if not self.path_exempt(path):
+                    line = raw[1:].decode("utf-8", "replace")
+                    where = "%s%s:%d" % (origin, path, lineno)
+                    self.scan_line(line, where, key=(path, line))
+                lineno += 1
+
+    # -- commits -----------------------------------------------------------
+    def check_email(self, email, where):
+        low = email.lower()
+        domain = low.rpartition("@")[2]
+        if "@" not in low or "." not in domain or re.search(r"\." + MACHINE_DOMAIN + r"$", domain):
+            self.add("block", "commit-identity", where, "machine-generated address <%s>" % email)
+        elif self.require_noreply and not (low.endswith(NOREPLY_SUFFIX) or low in self.allow_emails):
+            # The address is the finding; say which side, not what it is.
+            self.add("block", "commit-identity", where, "address is not a GitHub noreply address")
+        if self.deny is not None and self.deny.search(email):
+            self.add("block", "denylist", where, "<denylisted token>")
+
+    def scan_commit(self, sha):
+        short = sha[:9]
+        meta = git("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha).decode("utf-8", "replace")
+        an, ae, cn, ce, body = (meta.split("\0", 4) + [""] * 5)[:5]
+        self.check_email(ae, "commit %s author" % short)
+        self.check_email(ce, "commit %s committer" % short)
+        for who, name in (("author", an), ("committer", cn)):
+            if self.deny is not None and self.deny.search(name):
+                self.add("block", "denylist", "commit %s %s name" % (short, who), "<denylisted token>")
+        for n, line in enumerate(body.split("\n"), 1):
+            self.scan_line(line, "commit %s message:%d" % (short, n))
+        # Merge commits print nothing here; their content arrives through the
+        # commits they merge, or through --net.
+        patch = git("diff-tree", "-p", "-U0", "-r", "--root", "--no-commit-id", "--no-color",
+                    "--no-ext-diff", "--no-textconv", "--no-renames", sha)
+        self.scan_patch(patch, origin="%s:" % short)
+        # Binary files have no added lines in a patch: scan the new blob whole.
+        stat = git("diff-tree", "-r", "--root", "--no-commit-id", "--no-renames",
+                   "--diff-filter=ACMR", "--numstat", "-z", sha)
+        for entry in stat.split(b"\0"):
+            parts = entry.split(b"\t", 2)
+            if len(parts) == 3 and parts[0] == b"-":
+                path = parts[2].decode("utf-8", "replace")
+                if not self.path_exempt(path):
+                    self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
+
+    def scan_object(self, spec, label):
+        size = git("cat-file", "-s", spec, check=False).strip()
+        if not size.isdigit():
+            return
+        if int(size) > MAX_BLOB:
+            self.add("warn", "too-large", label, "not scanned (%s bytes)" % size.decode())
+            return
+        self.scan_blob(git("cat-file", "blob", spec), label)
+
+    def scan_commits(self, revargs):
+        out = git("rev-list", "--no-merges", *revargs).decode().split()
+        for sha in out:
+            self.scan_commit(sha)
+        merges = git("rev-list", "--merges", *revargs).decode().split()
+        for sha in merges:      # identity and message only
+            short = sha[:9]
+            meta = git("show", "-s", "--format=%ae%x00%ce%x00%B", sha).decode("utf-8", "replace")
+            ae, ce, body = (meta.split("\0", 2) + [""] * 3)[:3]
+            self.check_email(ae, "commit %s author" % short)
+            self.check_email(ce, "commit %s committer" % short)
+            for n, line in enumerate(body.split("\n"), 1):
+                self.scan_line(line, "commit %s message:%d" % (short, n))
+        return len(out) + len(merges)
+
+    def scan_net(self, base, head):
+        for spec in ("%s...%s" % (base, head), "%s..%s" % (base, head)):
+            try:
+                patch = git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+                            "--no-renames", spec)
+            except GitError:
+                continue
+            self.scan_patch(patch)
+            stat = git("diff", "--no-renames", "--diff-filter=ACMR", "--numstat", "-z", spec)
+            for entry in stat.split(b"\0"):
+                parts = entry.split(b"\t", 2)
+                if len(parts) == 3 and parts[0] == b"-":
+                    path = parts[2].decode("utf-8", "replace")
+                    if not self.path_exempt(path):
+                        self.scan_object("%s:%s" % (head, path), path)
+            return
+        raise GitError("cannot diff %s and %s" % (base, head))
+
+    def scan_tree(self, rev):
+        listing = git("ls-tree", "-r", "-z", rev)
+        for entry in listing.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, path = entry.partition(b"\t")
+            _mode, kind, sha = meta.decode().split()
+            path = path.decode("utf-8", "replace")
+            if kind != "blob" or self.path_exempt(path):
+                continue
+            self.scan_object(sha, path)
+
+    def scan_staged(self):
+        self.scan_patch(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
+                            "--no-textconv", "--no-renames"))
+
+    def scan_pre_push(self, remote, lines):
+        total = 0
+        for line in lines:
+            parts = line.split()
+            if len(parts) != 4:
+                continue
+            _lref, lsha, _rref, rsha = parts
+            if lsha == ZERO:
+                continue                      # deleting a remote ref publishes nothing
+            new_only = [lsha, "--not", "--remotes=%s" % remote]
+            revargs = new_only
+            # A remote tip we do not have locally (not fetched, or about to be
+            # overwritten) cannot bound the range; fall back to "not on the remote".
+            if rsha != ZERO and have_commit(rsha):
+                revargs = ["%s..%s" % (rsha, lsha)]
+            total += self.scan_commits(revargs)
+        return total
+
+
+def load_allow_globs(rev=None):
+    data = b""
+    try:
+        top = git("rev-parse", "--show-toplevel").decode().strip()
+        fp = os.path.join(top, ".privacy-allow")
+        if os.path.isfile(fp):
+            with open(fp, "rb") as fh:
+                data = fh.read()
+    except (GitError, OSError):
+        pass
+    if not data:
+        data = git("show", "%s:.privacy-allow" % (rev or "HEAD"), check=False)
+    globs = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        globs.append(line + "*" if line.endswith("/") else line)
+    return globs
+
+
+def load_tokens(files, env_value, with_self):
+    toks = []
+    for fp in files:
+        try:
+            with open(os.path.expanduser(fp), encoding="utf-8") as fh:
+                toks += [ln for ln in fh.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        except OSError:
+            pass
+    if env_value:
+        toks += re.split(r"[\n,]", env_value)
+    if with_self:
+        import socket
+        host = socket.gethostname().split(".")[0]
+        if host and host.lower() not in ("localhost", "runner"):
+            toks.append(host)
+    return toks
+
+
+def emit(findings, github):
+    for level, rule, where, excerpt in findings:
+        tag = "BLOCK" if level == "block" else "warn "
+        print("%s  %-16s %s  %s" % (tag, rule, where, excerpt))
+        if github:
+            esc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            kind = "error" if level == "block" else "warning"
+            print("::%s title=privacy/%s::%s %s" % (kind, rule, esc(where), esc(excerpt)))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Refuse identifying details before they are published.")
+    ap.add_argument("--commits", nargs="+", metavar="REVARG", action="append", default=[])
+    ap.add_argument("--commit", metavar="SHA", action="append", default=[])
+    ap.add_argument("--net", nargs=2, metavar=("BASE", "HEAD"), action="append", default=[])
+    ap.add_argument("--tree", nargs="?", const="HEAD", metavar="REV")
+    ap.add_argument("--staged", action="store_true")
+    ap.add_argument("--pre-push", metavar="REMOTE")
+    ap.add_argument("--tokens-file", action="append", default=[],
+                    help="file of literal tokens to refuse, one per line (kept out of the repository)")
+    ap.add_argument("--self", dest="with_self", action="store_true",
+                    help="also refuse this machine's host name")
+    ap.add_argument("--require-noreply", action="store_true",
+                    help="commit identities must use a GitHub noreply address")
+    ap.add_argument("--allow-email", action="append", default=[])
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args(argv)
+
+    if not (args.commits or args.commit or args.net or args.tree or args.staged or args.pre_push):
+        ap.error("pick at least one of --commits, --commit, --net, --tree, --staged, --pre-push")
+
+    require = args.require_noreply or os.environ.get("PRIVACY_REQUIRE_NOREPLY", "") in ("1", "true")
+    try:
+        sc = Scanner(
+            tokens=load_tokens(args.tokens_file, os.environ.get("PRIVACY_TOKENS", ""), args.with_self),
+            allow_globs=load_allow_globs(args.tree),
+            require_noreply=require,
+            allow_emails=args.allow_email,
+        )
+        n = 0
+        for revargs in args.commits:
+            n += sc.scan_commits(revargs)
+        for sha in args.commit:
+            n += sc.scan_commits(["--max-count=1", sha])
+        for base, head in args.net:
+            sc.scan_net(base, head)
+        if args.tree:
+            sc.scan_tree(args.tree)
+        if args.staged:
+            sc.scan_staged()
+        if args.pre_push:
+            n += sc.scan_pre_push(args.pre_push, sys.stdin.read().splitlines())
+    except GitError as exc:
+        print("privacy_scan: %s" % exc, file=sys.stderr)
+        return 2
+
+    emit(sc.findings, os.environ.get("GITHUB_ACTIONS") == "true")
+    blocked = sc.blocked()
+    if blocked:
+        print("\nprivacy_scan: %d finding(s) would publish identifying details." % len(blocked), file=sys.stderr)
+        print("Use a relative path, $HOME, or a placeholder; set a noreply git identity; or, for a\n"
+              "deliberate exception, add  %s  to the line or a glob to .privacy-allow." % PRAGMA,
+              file=sys.stderr)
+        return 1
+    if not args.quiet:
+        warns = len(sc.findings)
+        print("privacy_scan: clean (%d commit(s) checked%s)" % (n, ", %d warning(s)" % warns if warns else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

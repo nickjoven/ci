@@ -57,9 +57,65 @@ catches a bug.
 | `rust.yml` | `cargo fmt --check`, `clippy -D warnings`, `cargo test` | `strict-fmt`, `run-tests`, `test-args`, `clippy-args`, `toolchain` |
 | `python.yml` | `compileall`, `ruff`, `pytest` if a suite exists | `strict`, `run-tests`, `python-version` |
 
+| `privacy.yml` | home directories, machine-generated commit identities, agent scratch paths, tailnet addresses, in what a change adds | `full-tree`, `require-noreply`, secret `PRIVACY_TOKENS` |
+
 Defaults are deliberately tolerant. **A rollout that turns eight repos red at
 once trains you to ignore the notification** — which is the failure mode this
 whole system exists to prevent. Tighten per-repo once a repo is actually clean.
+
+## Privacy guard
+
+Public repositories kept picking up details of the machines the work was done
+on: absolute home directories in docs and recorded evidence, a
+`user@<host>.localdomain` commit identity from a box with no git identity set,
+per-session scratch paths written by coding agents. None is a secret, so secret
+scanning never fires, and each is permanent once pushed: GitHub keeps every
+commit pushed to a pull request under `refs/pull/N/head`, which only GitHub
+Support can remove.
+
+`scripts/privacy_scan.py` is one rule set with two callers.
+
+**The guard is local.** A `pre-push` hook (dotfiles, `~/.config/git/hooks`)
+runs the script on exactly the commits a push would publish and refuses the
+push. It adds what only the machine knows, its own host name and an optional
+token file, so those strings never have to be written down in a public
+repository to be refused.
+
+**CI is the backstop.** `privacy.yml` runs the same script on the pull request.
+It cannot un-publish anything; it keeps a miss out of the default branch.
+
+```yaml
+jobs:
+  privacy:
+    uses: nickjoven/ci/.github/workflows/privacy.yml@main
+```
+
+Three properties matter more than the pattern list:
+
+- **Commit by commit, not net diff.** A detail added in one commit and scrubbed
+  in the next is still published with the history, and a merge commit or rebase
+  merge carries it onto the default branch. The scan fails that pull request;
+  the way out is a squash.
+- **Identity and messages, not just files.** Author and committer addresses and
+  commit messages are checked. `require-noreply: true` additionally requires a
+  GitHub noreply address on every commit.
+- **Findings never echo a supplied token.** `PRIVACY_TOKENS` (an optional
+  repository secret, one literal per line) matches are reported as a location
+  only, because the logs of a public repository are public.
+
+Deliberate exceptions stay visible in review: `privacy:allow` on the line, or a
+path glob in `.privacy-allow` at the repository root (for retained evidence
+that must stay byte-identical). Neither exempts commit messages or identities.
+
+```bash
+python3 scripts/privacy_scan.py --tree HEAD                 # everything in the tree
+python3 scripts/privacy_scan.py --commits origin/main..HEAD # what a push would add
+python3 scripts/privacy_scan.py --commits=--all             # the whole history
+python3 -m unittest discover -s tests                       # the tests
+```
+
+What it does not do: find secrets (GitHub push protection does that, and it is
+free on public repositories), or remove anything already published.
 
 ## The audit
 
