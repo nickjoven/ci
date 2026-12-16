@@ -246,6 +246,117 @@ class DenylistAndAllow(Base):
         self.assertEqual(code, 1, out)
 
 
+class ReviewRegressions(Base):
+    """Defects found in review of the first version."""
+
+    TOK = {"PRIVACY_TOKENS": "quietbox42\nzeduser"}
+
+    def test_token_in_file_path_and_in_other_excerpts_is_never_echoed(self):
+        self.r.commit({"hosts/QuietBox42/notes.md": "built on QuietBox42\n",
+                       "run.log": "cd /home/ZedUser/code\n"},
+                      "notes", ident=("z", "zeduser@QuietBox42.localdomain"))
+        for gha in ("", "true"):
+            code, out = self.r.scan("--commits", self.base + "..HEAD", "--tree",
+                                    env=dict(self.TOK, GITHUB_ACTIONS=gha))
+            self.assertEqual(code, 1, out)
+            self.assertNotIn("quietbox42", out.lower())
+            self.assertNotIn("zeduser", out.lower())
+            self.assertIn("<redacted>", out)
+
+    def test_token_in_file_name_alone_is_refused(self):
+        self.r.commit({"QuietBox42.md": "nothing here\n"})
+        code, out = self.r.scan("--commits", self.base + "..HEAD", env=self.TOK)
+        self.assertEqual(code, 1, out)
+        self.assertIn("file name", out)
+
+    def test_newline_in_file_name_cannot_forge_a_workflow_command(self):
+        self.r.commit({"a\n::error::forged.txt": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commits", self.base + "..HEAD", env={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(code, 1, out)
+        self.assertFalse([ln for ln in out.splitlines() if ln.startswith("::error::forged")], out)
+
+    def _merge(self, resolve=None):
+        self.r.git("checkout", "-q", "-b", "side")
+        self.r.commit({"s.txt": "s\n"}, ident=("x", "x@box7.localdomain"))
+        self.r.git("checkout", "-q", "main")
+        self.r.commit({"m.txt": "m\n"})
+        self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        if resolve:
+            for name, text in resolve.items():
+                with open(os.path.join(self.r.dir, name), "w") as fh:
+                    fh.write(text)
+                self.r.git("add", name)
+        self.r.git("commit", "-q", "-m", "merge side")
+        return self.r.git("rev-parse", "HEAD")
+
+    def test_commit_mode_scans_exactly_the_named_commit(self):
+        self._merge()                               # history holds a bad identity
+        tip = self.r.commit({"t.txt": "fine\n"})
+        code, out = self.r.scan("--commit", tip)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit", out)
+
+    def test_commit_mode_on_a_merge_scans_the_merge(self):
+        merge = self._merge()
+        code, out = self.r.scan("--commit", merge)
+        self.assertEqual(code, 0, out)              # the merge itself is clean
+        self.assertIn("1 commit", out)
+
+    def test_content_introduced_by_a_merge_is_refused(self):
+        merge = self._merge(resolve={"evil.txt": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", merge)
+        self.assertEqual(code, 1, out)
+        self.assertIn("evil.txt", out)
+
+    def test_merge_does_not_re_report_what_its_parents_added(self):
+        self.r.git("checkout", "-q", "-b", "side")
+        self.r.commit({"s.txt": "/home/alyx/x\n"})
+        self.r.git("checkout", "-q", "main")
+        self.r.commit({"m.txt": "m\n"})
+        self.r.git("merge", "-q", "--no-ff", "side", "-m", "merge side")
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 0, out)
+
+    def test_pragma_does_not_exempt_a_commit_message(self):
+        self.r.commit({"f.txt": "x\n"}, "ran in /home/alyx/work privacy:allow")
+        code, out = self.r.scan("--commits", self.base + "..HEAD")
+        self.assertEqual(code, 1, out)
+
+    def test_utf16_text_in_a_binary(self):
+        self.r.commit({"clip.bin": b"\xff\xfe" + "C:\\Users\\alyx\\Videos".encode("utf-16-le") + b"\0\0\x01"})
+        code, out = self.r.scan("--commits", self.base + "..HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("windows-home", out)
+
+    def test_home_path_after_compiler_flag_and_escaped_newline(self):
+        for text in ("cc -I/home/alyx/include x.c", '"log": "start\\n/home/alyx/run"'):
+            self.r.commit({"f.txt": text + "\n"})
+            code, out = self.r.scan("--commit", "HEAD")
+            self.assertEqual(code, 1, text + out)
+
+    def test_relative_paths_named_home_still_pass(self):
+        self.r.commit({"f.txt": "src/home/components app/Users/list ./home/alyx\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 0, out)
+
+    def test_documentation_cgnat_example_passes(self):
+        self.r.commit({"f.txt": "peers 100.64.0.2 and 100.64.0.3\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 0, out)
+
+    def test_address_without_at_sign_is_called_malformed(self):
+        self.r.commit({"f.txt": "x\n"}, ident=("x", "not-an-address"))
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("malformed", out)
+
+    def test_submodule_entry_is_skipped(self):
+        self.r.git("update-index", "--add", "--cacheinfo", "160000," + self.base + ",vendor/sub")
+        self.r.git("commit", "-q", "-m", "add gitlink")
+        code, out = self.r.scan("--commit", "HEAD", "--tree")
+        self.assertEqual(code, 0, out)
+
+
 class PrePush(Base):
     ZERO = "0" * 40
 
@@ -261,6 +372,21 @@ class PrePush(Base):
         self.r.git("checkout", "-q", "-b", "topic")
         tip = self.r.commit({"f.txt": "/home/alyx/x\n"})
         line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)
+        self.assertEqual(code, 1, out)
+
+    def test_merge_content_is_scanned_on_push(self):
+        self.r.git("checkout", "-q", "-b", "side")
+        self.r.commit({"s.txt": "s\n"})
+        self.r.git("checkout", "-q", "main")
+        self.r.commit({"m.txt": "m\n"})
+        self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        with open(os.path.join(self.r.dir, "evil.txt"), "w") as fh:
+            fh.write("/home/alyx/x\n")
+        self.r.git("add", "evil.txt")
+        self.r.git("commit", "-q", "-m", "merge side")
+        tip = self.r.git("rev-parse", "HEAD")
+        line = "refs/heads/main %s refs/heads/main %s\n" % (tip, self.base)
         code, out = self.r.scan("--pre-push", "origin", stdin=line)
         self.assertEqual(code, 1, out)
 

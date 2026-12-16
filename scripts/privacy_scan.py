@@ -22,17 +22,19 @@ It scans commit by commit, not just the net diff: a detail added in one commit
 and removed in the next is still published with the history.
 
 Modes (combine freely):
-  --commits <rev-list args>   each non-merge commit: added lines, message, identity
-  --commit SHA                one commit, the same way
+  --commits <rev-list args>   each commit: added lines, message, identity
+                              (for a merge: only what the merge itself adds)
+  --commit SHA                exactly that one commit, the same way
   --net BASE HEAD             added lines of the net diff (three-dot, merge base)
   --tree [REV]                every blob in REV (default HEAD), binaries included
   --staged                    added lines in the index (pre-commit)
   --pre-push REMOTE           read pre-push ref lines on stdin, scan what is new
 
 Escapes, both visible in review:
-  a line containing  privacy:allow  is skipped
+  a line of a file containing  privacy:allow  is skipped
   .privacy-allow at the repository root lists path globs exempt from content
-  scanning (commit messages and identities are never exempt)
+  scanning
+  Neither applies to commit messages, commit identities or file names.
 
 Exit status: 0 clean (warnings do not fail), 1 findings, 2 usage or git error.
 Python 3.8+, standard library only.
@@ -68,9 +70,9 @@ MACHINE_DOMAIN = r"(?:localdomain|local|lan|internal|home\.arpa)"
 # (rule id, level, pattern, True when group 1 is a user name to vet)
 RULES = [
     ("home-path", "block",
-     re.compile(r"(?<![A-Za-z0-9_.$}~])/(?:home|Users)/([A-Za-z0-9._-]+)"), True),
+     re.compile(r"(?:(?<![A-Za-z0-9_.$}~])|(?<=\\[nrt])|(?<=-[ILD]))/(?:home|Users)/([A-Za-z0-9._-]+)"), True),
     ("windows-home", "block",
-     re.compile(r"(?:\b[A-Za-z]:\\{1,2}Users\\{1,2}|/mnt/[a-z]/Users/)([A-Za-z0-9._-]+)"), True),
+     re.compile(r"(?:(?<![A-Za-z0-9])[A-Za-z]:\\{1,2}Users\\{1,2}|/mnt/[a-z]/Users/)([A-Za-z0-9._-]+)"), True),
     ("agent-scratch", "block",
      re.compile(r"/tmp/claude-[0-9]+|\.claude/projects/-[A-Za-z0-9-]+"), False),
     # In content only the unmistakable default (an address at a .localdomain
@@ -79,7 +81,7 @@ RULES = [
     ("machine-identity", "block",
      re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.localdomain\b"), False),
     ("tailnet", "block",
-     re.compile(r"(?<![0-9.])100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])"
+     re.compile(r"(?<![0-9.])(?!100\.64\.0\.)100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])"
                 r"|\b[a-z0-9-]+\.ts\.net\b"), False),
     ("lan-address", "warn",
      re.compile(r"(?<![0-9.])192\.168\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])"), False),
@@ -132,7 +134,17 @@ class Scanner:
         self.deny = re.compile("|".join(re.escape(t) for t in toks), re.I) if toks else None
 
     # -- reporting ---------------------------------------------------------
+    def clean(self, text):
+        """What may be printed: no supplied token (matched the way the scan
+        matches, case-insensitively: the Actions runner only masks the exact
+        spelling of a secret), no control characters (a file name with a
+        newline could otherwise forge a workflow command)."""
+        if self.deny is not None:
+            text = self.deny.sub("<redacted>", text)
+        return re.sub(r"[\x00-\x1f\x7f]", "?", text)
+
     def add(self, level, rule, where, excerpt, key=None):
+        where, excerpt = self.clean(where), self.clean(excerpt)
         k = (rule, key if key is not None else where, excerpt)
         if k in self._seen:
             return
@@ -143,8 +155,8 @@ class Scanner:
         return [f for f in self.findings if f[0] == "block"]
 
     # -- text --------------------------------------------------------------
-    def scan_line(self, line, where, key=None):
-        if PRAGMA in line:
+    def scan_line(self, line, where, key=None, pragma=True):
+        if pragma and PRAGMA in line:
             return
         for rule, level, pat, vet in RULES:
             for m in pat.finditer(line):
@@ -154,6 +166,10 @@ class Scanner:
         if self.deny is not None and self.deny.search(line):
             # Never echo a denylisted token: CI logs of a public repo are public.
             self.add("block", "denylist", where, "<denylisted token>", key)
+
+    def scan_name(self, path, origin=""):
+        """A file's own path is published too. No pragma, no exemption."""
+        self.scan_line(path, "%s%s (file name)" % (origin, path), key=("name", path), pragma=False)
 
     def path_exempt(self, path):
         return any(fnmatch.fnmatchcase(path, g) for g in self.allow_globs)
@@ -167,9 +183,24 @@ class Scanner:
             for chunk in re.split(r"[\0\n]", text):
                 if chunk:
                     self.scan_line(chunk, "%s (binary)" % label, key=label)
+            # UTF-16 text (Windows tools, media metadata) is ASCII with a NUL
+            # after every character: squeeze the NULs out and look again.
+            for chunk in data.replace(b"\0", b"").decode("latin-1").split("\n"):
+                if chunk:
+                    self.scan_line(chunk, "%s (binary)" % label, key=label)
             return
         for n, line in enumerate(text.split("\n"), 1):
             self.scan_line(line, "%s:%d" % (label, n), key=(label, line))
+
+    @staticmethod
+    def _new_path(raw):
+        """Path from a '+++ b/path' header line; None for a deletion."""
+        name = raw[4:].decode("utf-8", "replace").strip()
+        if name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
+        if name == "/dev/null":
+            return None
+        return name[2:] if name[:2] in ("b/", "w/", "i/") else name
 
     def scan_patch(self, patch, origin=""):
         """Added lines of a unified diff produced with -U0."""
@@ -179,10 +210,9 @@ class Scanner:
                 path, header = None, True
                 continue
             if header and raw.startswith(b"+++ "):
-                name = raw[4:].decode("utf-8", "replace").strip()
-                if name.startswith('"') and name.endswith('"'):
-                    name = name[1:-1]
-                path = None if name == "/dev/null" else name[2:] if name[:2] in ("b/", "w/", "i/") else name
+                path = self._new_path(raw)
+                if path is not None:
+                    self.scan_name(path, origin)
                 continue
             if raw.startswith(b"@@ "):
                 header = False
@@ -198,11 +228,41 @@ class Scanner:
                     self.scan_line(line, where, key=(path, line))
                 lineno += 1
 
+    def scan_combined(self, patch, nparents, origin=""):
+        """Lines a merge commit adds that none of its parents had (a combined
+        diff from `diff-tree --cc -U0`): conflict resolutions and anything
+        slipped into the merge itself."""
+        path, header, lineno = None, False, 0
+        marker = b"@" * (nparents + 1) + b" "
+        for raw in patch.split(b"\n"):
+            if raw.startswith(b"diff --cc ") or raw.startswith(b"diff --combined "):
+                path, header = None, True
+                continue
+            if header and raw.startswith(b"+++ "):
+                path = self._new_path(raw)
+                continue
+            if raw.startswith(marker):
+                header = False
+                m = re.search(rb" \+(\d+)", raw)
+                lineno = int(m.group(1)) if m else 0
+                continue
+            if header or path is None or len(raw) < nparents:
+                continue
+            flags = raw[:nparents]
+            if b"-" in flags:
+                continue                      # not in the merge result
+            if flags == b"+" * nparents and not self.path_exempt(path):
+                line = raw[nparents:].decode("utf-8", "replace")
+                self.scan_line(line, "%s%s:%d" % (origin, path, lineno), key=(path, line))
+            lineno += 1
+
     # -- commits -----------------------------------------------------------
     def check_email(self, email, where):
         low = email.lower()
         domain = low.rpartition("@")[2]
-        if "@" not in low or "." not in domain or re.search(r"\." + MACHINE_DOMAIN + r"$", domain):
+        if "@" not in low:
+            self.add("block", "commit-identity", where, "malformed address <%s>" % email)
+        elif "." not in domain or re.search(r"\." + MACHINE_DOMAIN + r"$", domain):
             self.add("block", "commit-identity", where, "machine-generated address <%s>" % email)
         elif self.require_noreply and not (low.endswith(NOREPLY_SUFFIX) or low in self.allow_emails):
             # The address is the finding; say which side, not what it is.
@@ -211,18 +271,26 @@ class Scanner:
             self.add("block", "denylist", where, "<denylisted token>")
 
     def scan_commit(self, sha):
+        """Identity, message and added content of one commit, merge or not."""
         short = sha[:9]
-        meta = git("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha).decode("utf-8", "replace")
-        an, ae, cn, ce, body = (meta.split("\0", 4) + [""] * 5)[:5]
+        meta = git("show", "-s", "--format=%P%x00%an%x00%ae%x00%cn%x00%ce%x00%B", sha).decode("utf-8", "replace")
+        parents, an, ae, cn, ce, body = (meta.split("\0", 5) + [""] * 6)[:6]
+        nparents = len(parents.split())
         self.check_email(ae, "commit %s author" % short)
         self.check_email(ce, "commit %s committer" % short)
         for who, name in (("author", an), ("committer", cn)):
             if self.deny is not None and self.deny.search(name):
                 self.add("block", "denylist", "commit %s %s name" % (short, who), "<denylisted token>")
         for n, line in enumerate(body.split("\n"), 1):
-            self.scan_line(line, "commit %s message:%d" % (short, n))
-        # Merge commits print nothing here; their content arrives through the
-        # commits they merge, or through --net.
+            # No pragma here: a commit message cannot be reviewed line by line.
+            self.scan_line(line, "commit %s message:%d" % (short, n), pragma=False)
+        if nparents > 1:
+            # What the merged commits add is scanned with those commits. Here:
+            # only what the merge itself introduces.
+            patch = git("diff-tree", "--cc", "-U0", "-r", "--no-commit-id", "--no-color",
+                        "--no-ext-diff", "--no-textconv", sha)
+            self.scan_combined(patch, nparents, origin="%s:" % short)
+            return
         patch = git("diff-tree", "-p", "-U0", "-r", "--root", "--no-commit-id", "--no-color",
                     "--no-ext-diff", "--no-textconv", "--no-renames", sha)
         self.scan_patch(patch, origin="%s:" % short)
@@ -233,6 +301,7 @@ class Scanner:
             parts = entry.split(b"\t", 2)
             if len(parts) == 3 and parts[0] == b"-":
                 path = parts[2].decode("utf-8", "replace")
+                self.scan_name(path, "%s:" % short)
                 if not self.path_exempt(path):
                     self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
 
@@ -246,19 +315,10 @@ class Scanner:
         self.scan_blob(git("cat-file", "blob", spec), label)
 
     def scan_commits(self, revargs):
-        out = git("rev-list", "--no-merges", *revargs).decode().split()
+        out = git("rev-list", *revargs).decode().split()
         for sha in out:
             self.scan_commit(sha)
-        merges = git("rev-list", "--merges", *revargs).decode().split()
-        for sha in merges:      # identity and message only
-            short = sha[:9]
-            meta = git("show", "-s", "--format=%ae%x00%ce%x00%B", sha).decode("utf-8", "replace")
-            ae, ce, body = (meta.split("\0", 2) + [""] * 3)[:3]
-            self.check_email(ae, "commit %s author" % short)
-            self.check_email(ce, "commit %s committer" % short)
-            for n, line in enumerate(body.split("\n"), 1):
-                self.scan_line(line, "commit %s message:%d" % (short, n))
-        return len(out) + len(merges)
+        return len(out)
 
     def scan_net(self, base, head):
         for spec in ("%s...%s" % (base, head), "%s..%s" % (base, head)):
@@ -286,9 +346,11 @@ class Scanner:
             meta, _, path = entry.partition(b"\t")
             _mode, kind, sha = meta.decode().split()
             path = path.decode("utf-8", "replace")
-            if kind != "blob" or self.path_exempt(path):
-                continue
-            self.scan_object(sha, path)
+            if kind != "blob":
+                continue                      # gitlinks (submodules) have no content here
+            self.scan_name(path)
+            if not self.path_exempt(path):
+                self.scan_object(sha, path)
 
     def scan_staged(self):
         self.scan_patch(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
@@ -395,7 +457,7 @@ def main(argv=None):
         for revargs in args.commits:
             n += sc.scan_commits(revargs)
         for sha in args.commit:
-            n += sc.scan_commits(["--max-count=1", sha])
+            n += sc.scan_commits(["--no-walk", sha])
         for base, head in args.net:
             sc.scan_net(base, head)
         if args.tree:

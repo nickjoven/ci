@@ -35,7 +35,7 @@ on:
         default: main
     secrets:
       PRIVACY_TOKENS:
-        description: Optional. Literal tokens to refuse (host names and the like), one per line. Never echoed.
+        description: Optional. Literal tokens to refuse (host names and the like), one per line. Redacted from all output.
         required: false
 
 permissions:

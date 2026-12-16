@@ -56,7 +56,6 @@ catches a bug.
 |---|---|---|
 | `rust.yml` | `cargo fmt --check`, `clippy -D warnings`, `cargo test` | `strict-fmt`, `run-tests`, `test-args`, `clippy-args`, `toolchain` |
 | `python.yml` | `compileall`, `ruff`, `pytest` if a suite exists | `strict`, `run-tests`, `python-version` |
-
 | `privacy.yml` | home directories, machine-generated commit identities, agent scratch paths, tailnet addresses, in what a change adds | `full-tree`, `require-noreply`, secret `PRIVACY_TOKENS` |
 
 Defaults are deliberately tolerant. **A rollout that turns eight repos red at
@@ -95,17 +94,26 @@ Three properties matter more than the pattern list:
 - **Commit by commit, not net diff.** A detail added in one commit and scrubbed
   in the next is still published with the history, and a merge commit or rebase
   merge carries it onto the default branch. The scan fails that pull request;
-  the way out is a squash.
+  the way out is a squash. For a merge commit, what the merge itself adds
+  (a conflict resolution, or anything slipped in) is scanned as well.
 - **Identity and messages, not just files.** Author and committer addresses and
   commit messages are checked. `require-noreply: true` additionally requires a
   GitHub noreply address on every commit.
 - **Findings never echo a supplied token.** `PRIVACY_TOKENS` (an optional
-  repository secret, one literal per line) matches are reported as a location
-  only, because the logs of a public repository are public.
+  repository secret, one literal per line) is matched case-insensitively and
+  redacted from everything the scan prints: the finding, the file path in its
+  location, and any other rule's excerpt. The logs of a public repository are
+  public, and the runner only masks the exact spelling of a secret.
 
-Deliberate exceptions stay visible in review: `privacy:allow` on the line, or a
-path glob in `.privacy-allow` at the repository root (for retained evidence
-that must stay byte-identical). Neither exempts commit messages or identities.
+Deliberate exceptions stay visible in review: `privacy:allow` on a line of a
+file, or a path glob in `.privacy-allow` at the repository root (for retained
+evidence that must stay byte-identical). Neither exempts commit messages,
+commit identities or file names.
+
+Known limits: on a push with nothing to bound the range (a new branch, a
+rewritten history) CI checks the tip commit and the whole tree, not every
+commit; the local hook has no such gap, because it knows what the remote
+already has. Text in encodings other than UTF-8 and UTF-16 is not seen.
 
 ```bash
 python3 scripts/privacy_scan.py --tree HEAD                 # everything in the tree
