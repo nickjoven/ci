@@ -29,6 +29,7 @@ Modes (combine freely):
   --tree [REV]                every blob in REV (default HEAD), binaries included
   --staged                    added lines in the index (pre-commit)
   --pre-push REMOTE           read pre-push ref lines on stdin, scan what is new
+                              (--push-url URL: where the push really goes)
 
 Escapes, both visible in review:
   a line of a file containing  privacy:allow  is skipped
@@ -103,7 +104,9 @@ def git(*args, check=True, stdin=None):
         # Pin every setting that could change the output this script parses:
         # a signature block ahead of the format (log.showSignature) once made a
         # signed commit look like a merge, and its content went unscanned.
-        ("git", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+        # --no-replace-objects: a push sends the real object, so scan the real
+        # object, not whatever refs/replace says stands in for it.
+        ("git", "--no-replace-objects", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
          "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
          "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/") + args,
         input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -114,8 +117,40 @@ def git(*args, check=True, stdin=None):
 
 
 def have_commit(sha):
-    return subprocess.call(("git", "cat-file", "-e", sha + "^{commit}"),
+    return subprocess.call(("git", "--no-replace-objects", "cat-file", "-e", sha + "^{commit}"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def unquote_path(name):
+    """A path as git prints it in a diff header: quoted C-style when it holds a
+    quote, a backslash or a control character. Returns the real path, spaces
+    at either end included (they are part of the name)."""
+    if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
+        return name
+    raw, out, i = name[1:-1].encode("utf-8", "surrogateescape"), bytearray(), 0
+    while i < len(raw):
+        c = raw[i]
+        if c != 0x5C or i + 1 >= len(raw):
+            out.append(c)
+            i += 1
+            continue
+        nxt = chr(raw[i + 1])
+        if nxt in _C_ESCAPES:
+            out.append(_C_ESCAPES[nxt])
+            i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < len(raw) and j < i + 4 and chr(raw[j]) in "01234567":
+                j += 1
+            out.append(int(raw[i + 1:j], 8) & 0xFF)
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return out.decode("utf-8", "replace")
 
 
 def placeholder(name):
@@ -200,9 +235,10 @@ class Scanner:
     @staticmethod
     def _new_path(raw):
         """Path from a '+++ b/path' header line; None for a deletion."""
-        name = raw[4:].decode("utf-8", "replace").strip()
-        if name.startswith('"') and name.endswith('"'):
-            name = name[1:-1]
+        name = raw[4:].decode("utf-8", "replace")
+        if name.endswith("\t"):
+            name = name[:-1]                  # git appends a tab to names with spaces
+        name = unquote_path(name)
         if name == "/dev/null":
             return None
         return name[2:] if name[:2] in ("b/", "w/", "i/") else name
@@ -238,10 +274,15 @@ class Scanner:
         diff from `diff-tree --cc -U0`): conflict resolutions and anything
         slipped into the merge itself."""
         path, header, lineno = None, False, 0
+        section, opaque = None, set()
         marker = b"@" * (nparents + 1) + b" "
         for raw in patch.split(b"\n"):
             if raw.startswith(b"diff --cc ") or raw.startswith(b"diff --combined "):
                 path, header = None, True
+                section = unquote_path(raw.split(b" ", 2)[2].decode("utf-8", "replace"))
+                continue
+            if header and section and raw.startswith(b"Binary files "):
+                opaque.add(section)           # binary content, or a -diff attribute
                 continue
             if header and raw.startswith(b"+++ "):
                 path = self._new_path(raw)
@@ -260,6 +301,7 @@ class Scanner:
                 line = raw[nparents:].decode("utf-8", "replace")
                 self.scan_line(line, "%s%s:%d" % (origin, path, lineno), key=(path, line))
             lineno += 1
+        return opaque
 
     # -- commits -----------------------------------------------------------
     def check_email(self, email, where):
@@ -296,17 +338,20 @@ class Scanner:
             # only what the merge itself introduces.
             patch = git("diff-tree", "--cc", "-U0", "-r", "--no-commit-id", "--no-color",
                         "--no-ext-diff", "--no-textconv", sha)
-            self.scan_combined(patch, nparents, origin="%s:" % short)
+            opaque = self.scan_combined(patch, nparents, origin="%s:" % short)
             names = git("diff-tree", "--cc", "--name-only", "-r", "-z", "--no-commit-id", sha)
             for raw in names.split(b"\0"):
                 if not raw:
                     continue
                 path = raw.decode("utf-8", "replace")
                 self.scan_name(path, "%s:" % short)
-                spec = "%s:%s" % (sha, path)
-                head = git("cat-file", "blob", spec, check=False)[:8192]
-                if b"\0" in head and not self.path_exempt(path):
-                    self.scan_object(spec, "%s:%s" % (short, path))
+                # Where git will not diff the file (binary content, or a -diff
+                # attribute) there are no added lines to look at: scan it whole.
+                # Not every file without hunks: a file both sides edited and
+                # git merged cleanly has none either, and its old content is
+                # not something this merge adds.
+                if path in opaque and not self.path_exempt(path):
+                    self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
             return
         patch = git("diff-tree", "-p", "-U0", "-r", "--root", "--no-commit-id", "--no-color",
                     "--no-ext-diff", "--no-textconv", "--no-renames", sha)
@@ -374,23 +419,104 @@ class Scanner:
         self.scan_patch(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
                             "--no-textconv", "--no-renames"))
 
-    def scan_pre_push(self, remote, lines):
-        total = 0
+    def scan_pre_push(self, remote, lines, url=None):
+        """What a push would newly publish: for an update, the range from the
+        remote's tip; for a new ref, everything the remote does not hold.
+
+        "Does not hold" is asked of the remote itself. Remote-tracking refs only
+        say what it held at the last fetch: after a history rewrite on the
+        remote they still vouch for the old commits, and a push from a stale
+        clone would put those back unscanned."""
+        target = url or remote
+        target_shown = re.sub(r"://[^/@\s]+@", "://", target)    # never print credentials
+        todo = []
         for line in lines:
             parts = line.split()
-            if len(parts) != 4:
-                continue
-            _lref, lsha, _rref, rsha = parts
-            if lsha == ZERO:
-                continue                      # deleting a remote ref publishes nothing
-            new_only = [lsha, "--not", "--remotes=%s" % remote]
-            revargs = new_only
-            # A remote tip we do not have locally (not fetched, or about to be
-            # overwritten) cannot bound the range; fall back to "not on the remote".
+            if len(parts) == 4 and parts[1] != ZERO:   # a delete publishes nothing
+                todo.append((parts[1], parts[3]))
+        need_bound = any(rsha == ZERO or not have_commit(rsha) for _l, rsha in todo)
+        published = ["--remotes=%s" % remote]
+        # (the tracking refs describe the fetch side; with a separate pushurl
+        # they are the best available guess when the push side cannot be asked)
+        if need_bound and not os.environ.get("PRIVACY_OFFLINE"):
+            refs = remote_refs(target)
+            if refs is not None:
+                # refs holds only names that are valid ref names (remote_refs):
+                # a name like "refs/heads/x:refs/heads/main" would otherwise be
+                # a refspec and let a hostile remote move a ref of this clone.
+                missing = sorted(ref for ref, sha in refs.items()
+                                 if ref.startswith("refs/heads/") and not have_commit(sha))
+                if missing:
+                    # The remote moved since the last fetch. Without those
+                    # commits nothing bounds the range and the whole history
+                    # would be scanned (and blamed on this push). Get the
+                    # objects; no ref of this clone is moved.
+                    # --refmap= : without it git "opportunistically" updates the
+                    # remote-tracking refs of a matching configured remote.
+                    remote_git(("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                "--no-recurse-submodules", "--refmap=", target) + tuple(missing),
+                               timeout=120)
+                    if any(not have_commit(refs[ref]) for ref in missing):
+                        raise GitError(
+                            "%s holds commits this clone does not have, so what this push would "
+                            "newly publish cannot be worked out. Run `git fetch %s` and push again."
+                            % (target_shown, target_shown))
+                published = sorted({sha for sha in refs.values() if have_commit(sha)})
+        total = 0
+        for lsha, rsha in todo:
             if rsha != ZERO and have_commit(rsha):
                 revargs = ["%s..%s" % (rsha, lsha)]
+            else:
+                revargs = [lsha, "--not"] + published
             total += self.scan_commits(revargs)
         return total
+
+
+def remote_git(args, timeout):
+    """Run a git command that talks to a remote: no credential prompt (the push
+    itself already authenticated; a second prompt inside a hook is a trap), and
+    on timeout the whole process group goes, transport helper included.
+    Returns stdout, or None when it failed or timed out."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        proc = subprocess.Popen(("git",) + tuple(args), stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                env=env, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+        proc.wait()
+        return None
+    return out if proc.returncode == 0 else None
+
+
+def remote_refs(target):
+    """{refname: sha} for the remote's branches and tags, or None if it cannot be asked."""
+    out = remote_git(("ls-remote", "--heads", "--tags", target), timeout=20)
+    if out is None:
+        return None
+    refs = {}
+    for ln in out.decode("utf-8", "replace").splitlines():
+        sha, _, ref = ln.partition("\t")
+        if re.fullmatch(r"[0-9a-f]{40,64}", sha) and valid_ref(ref):
+            refs[ref] = sha
+    return refs
+
+
+_BAD_REF = re.compile(r"[:*?\[\\^~\s\x00-\x1f\x7f]|\.\.|@\{|//|/\.|\.lock(/|$)|[/.]$")
+
+
+def valid_ref(ref):
+    """A real, fully qualified ref name (the rules of git-check-ref-format):
+    nothing git would read as a refspec (":"), a pattern ("*"), a revision
+    expression or an option."""
+    return ref.startswith("refs/") and len(ref) < 1024 and not _BAD_REF.search(ref)
 
 
 def load_allow_globs(rev=None):
@@ -450,6 +576,8 @@ def main(argv=None):
     ap.add_argument("--tree", nargs="?", const="HEAD", metavar="REV")
     ap.add_argument("--staged", action="store_true")
     ap.add_argument("--pre-push", metavar="REMOTE")
+    ap.add_argument("--push-url", metavar="URL",
+                    help="with --pre-push: the URL being pushed to (a remote's pushurl can differ from its url)")
     ap.add_argument("--tokens-file", action="append", default=[],
                     help="file of literal tokens to refuse, one per line (kept out of the repository)")
     ap.add_argument("--self", dest="with_self", action="store_true",
@@ -483,7 +611,7 @@ def main(argv=None):
         if args.staged:
             sc.scan_staged()
         if args.pre_push:
-            n += sc.scan_pre_push(args.pre_push, sys.stdin.read().splitlines())
+            n += sc.scan_pre_push(args.pre_push, sys.stdin.read().splitlines(), args.push_url)
     except GitError as exc:
         print("privacy_scan: %s" % exc, file=sys.stderr)
         return 2

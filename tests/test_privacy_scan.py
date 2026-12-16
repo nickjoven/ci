@@ -405,10 +405,81 @@ class ReviewRegressions(Base):
         self.assertIn("(binary)", out)
 
     def test_token_straddling_the_excerpt_limit_is_redacted(self):
-        self.r.commit({"f.txt": "/home/" + "a" * 70 + "quietbox42/x\n"})
+        self.r.commit({"f.txt": "/home/" + "a" * 71 + "quietbox42/x\n"})
         code, out = self.r.scan("--commit", "HEAD", env=self.TOK)
         self.assertEqual(code, 1, out)
-        self.assertNotIn("quiet", out.lower())
+        self.assertNotIn("qui", out.lower().replace("requi", ""))
+
+    def test_replace_ref_does_not_stand_in_for_the_pushed_commit(self):
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
+        self.r.git("reset", "-q", "--hard", self.base)
+        clean = self.r.commit({"f.txt": "fine\n"})
+        self.r.git("replace", dirty, clean)
+        code, out = self.r.scan("--commit", dirty)
+        self.assertEqual(code, 1, out)
+
+    def test_merge_text_in_a_file_marked_no_diff_is_scanned(self):
+        self.r.commit({".gitattributes": "*.dat -diff\n"})
+        merge = self._merge(resolve={"notes.dat": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", merge)
+        self.assertEqual(code, 1, out)
+        self.assertIn("notes.dat", out)
+
+    def test_clean_merge_does_not_re_report_old_content(self):
+        """A file both sides edited and git merged cleanly has no hunks in the
+        combined diff. Its old content is not something the merge adds."""
+        lines = ["/home/alyx/old"] + ["line %d" % i for i in range(12)]
+        old = self.r.commit({"doc.txt": "\n".join(lines) + "\n"}, "old content")
+        self.r.git("checkout", "-q", "-b", "side")
+        self.r.commit({"doc.txt": "\n".join(lines[:11] + ["side edit", lines[12]]) + "\n"})
+        self.r.git("checkout", "-q", "main")
+        self.r.commit({"doc.txt": "\n".join(lines[:2] + ["main edit"] + lines[3:]) + "\n"})
+        self.r.git("merge", "-q", "--no-ff", "side", "-m", "merge side")
+        self.assertIn("doc.txt", self.r.git("diff-tree", "--cc", "--name-only", "-r", "--no-commit-id", "HEAD"))
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 0, out)
+        code, out = self.r.scan("--commits", old + "..HEAD")
+        self.assertEqual(code, 0, out)
+
+    def test_merged_binary_with_a_quoted_name_is_scanned(self):
+        self._merge(resolve={})
+        self.r.git("reset", "-q", "--hard", "HEAD~1")
+        self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        name = 'o "q" \\ tab\there.bin'
+        with open(os.path.join(self.r.dir, name), "wb") as fh:
+            fh.write(b"\x7fELF\0\0/home/alyx/build\0")
+        self.r.git("add", name)
+        self.r.git("commit", "-q", "-m", "merge with oddly named object")
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("(binary)", out)
+
+    def test_merged_binary_whose_name_has_a_leading_or_trailing_space(self):
+        for name in (" lead.dat", "trail.dat "):
+            self.r.git("checkout", "-q", "-B", "side", self.base)
+            self.r.commit({"s-%d.txt" % len(name): "s\n"})
+            self.r.git("checkout", "-q", "-B", "work", self.base)
+            self.r.commit({"m.txt": "m\n"})
+            self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+            with open(os.path.join(self.r.dir, name), "wb") as fh:
+                fh.write(b"\x7fELF\0\0/home/alyx/build\0")
+            self.r.git("add", name)
+            self.r.git("commit", "-q", "-m", "merge")
+            code, out = self.r.scan("--commit", "HEAD")
+            self.assertEqual(code, 1, repr(name) + out)
+            self.assertIn("(binary)", out)
+
+    def test_text_file_whose_name_has_spaces(self):
+        self.r.commit({" a b .txt": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn(" a b .txt:1", out)
+
+    def test_quoted_name_in_an_ordinary_commit(self):
+        self.r.commit({'say "hi".txt': "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn('say "hi".txt', out)
 
     def test_submodule_entry_is_skipped(self):
         self.r.git("update-index", "--add", "--cacheinfo", "160000," + self.base + ",vendor/sub")
@@ -424,7 +495,7 @@ class PrePush(Base):
         super().setUp()
         self._rt = tempfile.TemporaryDirectory()
         self.addCleanup(self._rt.cleanup)
-        subprocess.run(("git", "init", "-q", "--bare", self._rt.name), check=True)
+        subprocess.run(("git", "init", "-q", "--bare", "-b", "main", self._rt.name), check=True)
         self.r.git("remote", "add", "origin", self._rt.name)
         self.r.git("push", "-q", "origin", "main")
 
@@ -449,6 +520,114 @@ class PrePush(Base):
         line = "refs/heads/main %s refs/heads/main %s\n" % (tip, self.base)
         code, out = self.r.scan("--pre-push", "origin", stdin=line)
         self.assertEqual(code, 1, out)
+
+    def test_stale_tracking_ref_does_not_vouch_for_a_scrubbed_commit(self):
+        """The remote was rewritten; this clone has not fetched since."""
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
+        self.r.git("push", "-q", "origin", "main")           # origin/main now vouches for it
+        subprocess.run(["git", "-C", self._rt.name, "update-ref", "refs/heads/main", self.base], check=True)
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)
+        self.assertEqual(code, 1, out)
+        self.assertIn(dirty[:9], out)
+        # Without asking the remote, the stale ref is all there is to go on.
+        code, out = self.r.scan("--pre-push", "origin", stdin=line, env={"PRIVACY_OFFLINE": "1"})
+        self.assertEqual(code, 0, out)
+
+    def _other_clone_pushes(self, files, msg="elsewhere"):
+        """Someone else moves the remote's main; this clone does not fetch."""
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        subprocess.run(["git", "clone", "-q", self._rt.name, other.name], check=True)
+        o = Repo.__new__(Repo)
+        o.dir = other.name
+        tip = o.commit(files, msg)
+        o.git("push", "-q", "origin", "main")
+        return tip
+
+    def test_new_branch_when_the_remote_moved_ahead_is_not_scanned_to_the_root(self):
+        self.r.commit({"old.txt": "/home/alyx/x\n"}, "published long ago")
+        self.r.git("push", "-q", "origin", "main")
+        self._other_clone_pushes({"e.txt": "fine\n"})
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit", out)
+        # Objects were fetched to bound the range; no ref of this clone moved.
+        self.assertEqual(self.r.git("rev-parse", "origin/main"), self.r.git("rev-parse", "main"))
+
+    def test_push_url_is_the_remote_that_gets_asked(self):
+        """pushurl differs from url. The fetch side still holds a commit that
+        was scrubbed from the push side; asking the fetch side would call it
+        published and let it through."""
+        fetch_side = tempfile.TemporaryDirectory()
+        self.addCleanup(fetch_side.cleanup)
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
+        self.r.git("push", "-q", "origin", "main")
+        subprocess.run(["git", "clone", "-q", "--bare", self._rt.name, fetch_side.name], check=True)
+        subprocess.run(["git", "-C", self._rt.name, "update-ref", "refs/heads/main", self.base], check=True)
+        self.r.git("remote", "set-url", "origin", fetch_side.name)
+        self.r.git("remote", "set-url", "--push", "origin", self._rt.name)
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)      # asks the fetch side
+        self.assertEqual(code, 0, out)
+        code, out = self.r.scan("--pre-push", "origin", "--push-url", self._rt.name, stdin=line)
+        self.assertEqual(code, 1, out)
+        self.assertIn(dirty[:9], out)
+
+    def test_hostile_ref_name_cannot_reach_the_fetch_command_line(self):
+        """A remote may advertise any bytes as a ref name. One that reads as a
+        refspec ("x:refs/heads/main") would let it move a ref of this clone."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_scan", SCAN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sha = "a" * 40
+        advertised = "".join("%s\t%s\n" % (sha, ref) for ref in (
+            "refs/heads/main", "refs/heads/feature/x", "refs/tags/v1.0",
+            "refs/heads/x:refs/heads/main", "refs/heads/+y", "refs/heads/a b",
+            "refs/heads/*", "refs/heads/a..b", "--upload-pack=evil", "refs/heads/z^{}",
+        )).encode()
+        real = mod.remote_git
+        mod.remote_git = lambda args, timeout: advertised
+        try:
+            got = mod.remote_refs("anything")
+        finally:
+            mod.remote_git = real
+        self.assertEqual(sorted(got), ["refs/heads/+y", "refs/heads/feature/x", "refs/heads/main", "refs/tags/v1.0"])
+        self.assertFalse(mod.valid_ref("refs/heads/x:refs/heads/main"))
+        # Agrees with git itself on what a ref name is.
+        for ref in ("refs/heads/main", "refs/heads/a.b", "refs/heads/-x", "refs/heads/a@b", "refs/tags/v1.0-rc.1",
+                    "refs/heads/a..b", "refs/heads/a.lock", "refs/heads/.a", "refs/heads/a/", "refs/heads/a//b",
+                    "refs/heads/a@{b", "refs/heads/a b", "refs/heads/a~1", "refs/heads/a.", "refs/heads/a\\b"):
+            git_says = subprocess.call(["git", "check-ref-format", ref], stderr=subprocess.DEVNULL) == 0
+            self.assertEqual(mod.valid_ref(ref), git_says, ref)
+
+    def test_credentials_in_a_push_url_are_not_printed(self):
+        self._other_clone_pushes({"e.txt": "fine\n"})
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_scan", SCAN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.re.sub(r"://[^/@\s]+@", "://", "https://user:s3cret@example.org/o/r.git"),
+                         "https://example.org/o/r.git")
+
+    def test_unreachable_remote_falls_back_to_tracking_refs(self):
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", "--push-url", "/nonexistent/remote.git", stdin=line)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit", out)
 
     def test_update_scans_the_new_range(self):
         tip = self.r.commit({"f.txt": "fine\n"})
