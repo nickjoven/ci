@@ -95,7 +95,8 @@ Three properties matter more than the pattern list:
   in the next is still published with the history, and a merge commit or rebase
   merge carries it onto the default branch. The scan fails that pull request;
   the way out is a squash. For a merge commit, what the merge itself adds
-  (a conflict resolution, or anything slipped in) is scanned as well.
+  (a conflict resolution, or anything slipped in) is scanned as well, and
+  nothing else: lines the merged branches already had are not reported again.
 - **Identity and messages, not just files.** Author and committer addresses and
   commit messages are checked. `require-noreply: true` additionally requires a
   GitHub noreply address on every commit.
@@ -115,7 +116,12 @@ rewritten history) CI checks the tip commit and the whole tree, not every
 commit; the local hook has no such gap, because it asks the remote what it
 holds at that moment (remote-tracking refs would only say what it held at the
 last fetch, and after a history rewrite they vouch for commits that are gone).
-Text in encodings other than UTF-8 and UTF-16 is not seen.
+When the remote has moved since the last fetch, the hook fetches those commits
+(objects only, no ref of the clone moves) so that the range has a bound; when
+the remote cannot be asked at all it falls back to the tracking refs. Text in
+encodings other than UTF-8 and UTF-16 is not seen, and neither is anything
+inside an encoded payload such as a base64-embedded binary: scan the binary
+before it is embedded.
 
 ```bash
 python3 scripts/privacy_scan.py --tree HEAD                 # everything in the tree
