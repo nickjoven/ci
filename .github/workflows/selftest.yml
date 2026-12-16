@@ -1,0 +1,30 @@
+name: selftest
+
+# The shared workflows are code that every repository runs. Test them here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: privacy_scan tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  privacy:
+    # Dogfood: this repository is public too. On a pull request, take the
+    # scanner from the pull request itself so a change to it is exercised.
+    uses: ./.github/workflows/privacy.yml
+    with:
+      full-tree: true
+      ci-ref: ${{ github.event.pull_request.head.sha || github.sha }}

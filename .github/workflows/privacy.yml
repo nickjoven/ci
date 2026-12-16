@@ -1,0 +1,95 @@
+name: privacy
+
+# Reusable guard against publishing identifying details: home directories,
+# machine-generated commit identities, agent scratch paths, tailnet addresses.
+# Callers reference this instead of reproducing it (stubs/privacy.yml):
+#
+#   jobs:
+#     privacy:
+#       uses: nickjoven/ci/.github/workflows/privacy.yml@main
+#
+# This is the backstop, not the guard. By the time it runs, the push is
+# already public, and the pull-request ref keeps every pushed commit for good.
+# The guard is the local pre-push hook, which calls the same script
+# (scripts/privacy_scan.py). What this job does is keep a miss out of the
+# default branch and say so loudly.
+#
+# It scans commit by commit, so a detail added in one commit and removed in a
+# later one still fails: with a merge commit or a rebase merge that history
+# lands on the default branch. (Squash is the way out, after a scrub.)
+
+on:
+  workflow_call:
+    inputs:
+      full-tree:
+        description: Also scan every file at HEAD, not only what the change adds. Turn on once a repo is clean.
+        type: boolean
+        default: false
+      require-noreply:
+        description: Fail commits whose author or committer is not a GitHub noreply address (bots excepted).
+        type: boolean
+        default: false
+      ci-ref:
+        description: Ref of nickjoven/ci to take the scanner from.
+        type: string
+        default: main
+    secrets:
+      PRIVACY_TOKENS:
+        description: Optional. Literal tokens to refuse (host names and the like), one per line. Redacted from all output.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: identifying details
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: nickjoven/ci
+          ref: ${{ inputs.ci-ref }}
+          path: .ci-shared
+          persist-credentials: false
+
+      - name: scan
+        # Every value from the event goes through the environment, never into
+        # the script text: branch names and refs are attacker-controlled.
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          FULL_TREE: ${{ inputs.full-tree }}
+          REQUIRE_NOREPLY: ${{ inputs.require-noreply }}
+          PRIVACY_TOKENS: ${{ secrets.PRIVACY_TOKENS }}
+        run: |
+          set -eu
+          scan=".ci-shared/scripts/privacy_scan.py"
+          zero="0000000000000000000000000000000000000000"
+          set --
+          case "$EVENT" in
+            pull_request)
+              set -- --commits "$PR_BASE..$PR_HEAD" --net "$PR_BASE" "$PR_HEAD" ;;
+            push)
+              if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$zero" ] \
+                 && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+                set -- --commits "$PUSH_BEFORE..$PUSH_AFTER"
+              else
+                # New branch or rewritten history: nothing to bound the range
+                # with, so check the tip commit and the whole tree.
+                set -- --commit "$PUSH_AFTER" --tree "$PUSH_AFTER"
+              fi ;;
+            *)
+              set -- --tree HEAD ;;
+          esac
+          if [ "$FULL_TREE" = "true" ]; then set -- "$@" --tree HEAD; fi
+          if [ "$REQUIRE_NOREPLY" = "true" ]; then set -- "$@" --require-noreply; fi
+          python3 "$scan" "$@"

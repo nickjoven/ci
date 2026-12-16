@@ -1,0 +1,3 @@
+# Paths exempt from content scanning (commit messages and identities never are).
+# The scanner's tests have to spell out the strings the scanner refuses.
+tests/test_privacy_scan.py
