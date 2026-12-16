@@ -441,6 +441,25 @@ class ReviewRegressions(Base):
         code, out = self.r.scan("--commits", old + "..HEAD")
         self.assertEqual(code, 0, out)
 
+    def test_merged_binary_with_a_quoted_name_is_scanned(self):
+        self._merge(resolve={})
+        self.r.git("reset", "-q", "--hard", "HEAD~1")
+        self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        name = 'o "q" \\ tab\there.bin'
+        with open(os.path.join(self.r.dir, name), "wb") as fh:
+            fh.write(b"\x7fELF\0\0/home/alyx/build\0")
+        self.r.git("add", name)
+        self.r.git("commit", "-q", "-m", "merge with oddly named object")
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("(binary)", out)
+
+    def test_quoted_name_in_an_ordinary_commit(self):
+        self.r.commit({'say "hi".txt': "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn('say "hi".txt', out)
+
     def test_submodule_entry_is_skipped(self):
         self.r.git("update-index", "--add", "--cacheinfo", "160000," + self.base + ",vendor/sub")
         self.r.git("commit", "-q", "-m", "add gitlink")
@@ -455,7 +474,7 @@ class PrePush(Base):
         super().setUp()
         self._rt = tempfile.TemporaryDirectory()
         self.addCleanup(self._rt.cleanup)
-        subprocess.run(("git", "init", "-q", "--bare", self._rt.name), check=True)
+        subprocess.run(("git", "init", "-q", "--bare", "-b", "main", self._rt.name), check=True)
         self.r.git("remote", "add", "origin", self._rt.name)
         self.r.git("push", "-q", "origin", "main")
 
@@ -524,7 +543,7 @@ class PrePush(Base):
         """pushurl differs from url: the fetch side is empty, the push side is not."""
         empty = tempfile.TemporaryDirectory()
         self.addCleanup(empty.cleanup)
-        subprocess.run(["git", "init", "-q", "--bare", empty.name], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", empty.name], check=True)
         self.r.commit({"f.txt": "/home/alyx/x\n"})
         self.r.git("push", "-q", "origin", "main")
         subprocess.run(["git", "-C", self._rt.name, "update-ref", "refs/heads/main", self.base], check=True)
@@ -535,6 +554,28 @@ class PrePush(Base):
         line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
         code, out = self.r.scan("--pre-push", "origin", "--push-url", self._rt.name, stdin=line)
         self.assertEqual(code, 1, out)      # the scrubbed commit is not on the push side
+
+    def test_hostile_ref_name_cannot_reach_the_fetch_command_line(self):
+        """A remote may advertise any bytes as a ref name. One that reads as a
+        refspec ("x:refs/heads/main") would let it move a ref of this clone."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_scan", SCAN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sha = "a" * 40
+        advertised = "".join("%s\t%s\n" % (sha, ref) for ref in (
+            "refs/heads/main", "refs/heads/feature/x", "refs/tags/v1.0",
+            "refs/heads/x:refs/heads/main", "refs/heads/+y", "refs/heads/a b",
+            "refs/heads/*", "refs/heads/a..b", "--upload-pack=evil", "refs/heads/z^{}",
+        )).encode()
+        real = mod.remote_git
+        mod.remote_git = lambda args, timeout: advertised
+        try:
+            got = mod.remote_refs("anything")
+        finally:
+            mod.remote_git = real
+        self.assertEqual(sorted(got), ["refs/heads/+y", "refs/heads/feature/x", "refs/heads/main", "refs/tags/v1.0"])
+        self.assertFalse(mod.valid_ref("refs/heads/x:refs/heads/main"))
 
     def test_unreachable_remote_falls_back_to_tracking_refs(self):
         self.r.git("checkout", "-q", "-b", "topic")

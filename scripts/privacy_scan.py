@@ -121,6 +121,38 @@ def have_commit(sha):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
 
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def unquote_path(name):
+    """A path as git prints it in a diff header: quoted C-style when it holds a
+    quote, a backslash or a control character. Returns the real path."""
+    name = name.strip()
+    if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
+        return name
+    raw, out, i = name[1:-1].encode("utf-8", "surrogateescape"), bytearray(), 0
+    while i < len(raw):
+        c = raw[i]
+        if c != 0x5C or i + 1 >= len(raw):
+            out.append(c)
+            i += 1
+            continue
+        nxt = chr(raw[i + 1])
+        if nxt in _C_ESCAPES:
+            out.append(_C_ESCAPES[nxt])
+            i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < len(raw) and j < i + 4 and chr(raw[j]) in "01234567":
+                j += 1
+            out.append(int(raw[i + 1:j], 8) & 0xFF)
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return out.decode("utf-8", "replace")
+
+
 def placeholder(name):
     low = name.lower().strip(".")
     return (
@@ -203,9 +235,7 @@ class Scanner:
     @staticmethod
     def _new_path(raw):
         """Path from a '+++ b/path' header line; None for a deletion."""
-        name = raw[4:].decode("utf-8", "replace").strip()
-        if name.startswith('"') and name.endswith('"'):
-            name = name[1:-1]
+        name = unquote_path(raw[4:].decode("utf-8", "replace"))
         if name == "/dev/null":
             return None
         return name[2:] if name[:2] in ("b/", "w/", "i/") else name
@@ -246,9 +276,7 @@ class Scanner:
         for raw in patch.split(b"\n"):
             if raw.startswith(b"diff --cc ") or raw.startswith(b"diff --combined "):
                 path, header = None, True
-                section = raw.split(b" ", 2)[2].decode("utf-8", "replace").strip()
-                if section.startswith('"') and section.endswith('"'):
-                    section = section[1:-1]
+                section = unquote_path(raw.split(b" ", 2)[2].decode("utf-8", "replace"))
                 continue
             if header and section and raw.startswith(b"Binary files "):
                 opaque.add(section)           # binary content, or a -diff attribute
@@ -404,9 +432,14 @@ class Scanner:
                 todo.append((parts[1], parts[3]))
         need_bound = any(rsha == ZERO or not have_commit(rsha) for _l, rsha in todo)
         published = ["--remotes=%s" % remote]
+        # (the tracking refs describe the fetch side; with a separate pushurl
+        # they are the best available guess when the push side cannot be asked)
         if need_bound and not os.environ.get("PRIVACY_OFFLINE"):
             refs = remote_refs(target)
             if refs is not None:
+                # refs holds only names that are valid ref names (remote_refs):
+                # a name like "refs/heads/x:refs/heads/main" would otherwise be
+                # a refspec and let a hostile remote move a ref of this clone.
                 missing = sorted(ref for ref, sha in refs.items()
                                  if ref.startswith("refs/heads/") and not have_commit(sha))
                 if missing:
@@ -423,7 +456,7 @@ class Scanner:
                         raise GitError(
                             "%s holds commits this clone does not have, so what this push would "
                             "newly publish cannot be worked out. Run `git fetch %s` and push again."
-                            % (remote, remote))
+                            % (target, target))
                 published = sorted({sha for sha in refs.values() if have_commit(sha)})
         total = 0
         for lsha, rsha in todo:
@@ -467,9 +500,18 @@ def remote_refs(target):
     refs = {}
     for ln in out.decode("utf-8", "replace").splitlines():
         sha, _, ref = ln.partition("\t")
-        if re.fullmatch(r"[0-9a-f]{40,64}", sha) and ref.startswith("refs/"):
+        if re.fullmatch(r"[0-9a-f]{40,64}", sha) and valid_ref(ref):
             refs[ref] = sha
     return refs
+
+
+def valid_ref(ref):
+    """A real, fully qualified ref name: nothing git would read as a refspec
+    (":"), a pattern ("*"), a revision expression or an option."""
+    if not ref.startswith("refs/") or re.search(r"[:*?\[\\^~\s\x00-\x1f\x7f]", ref) or ".." in ref:
+        return False
+    return subprocess.call(("git", "check-ref-format", ref),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
 
 def load_allow_globs(rev=None):
