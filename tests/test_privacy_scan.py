@@ -350,6 +350,66 @@ class ReviewRegressions(Base):
         self.assertEqual(code, 1, out)
         self.assertIn("malformed", out)
 
+    def test_signed_commit_with_show_signature_is_still_scanned(self):
+        """Round 2: a signature block ahead of the format made a signed commit
+        look like a merge, and its content was skipped."""
+        import shutil
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen not available")
+        key = os.path.join(self.r.dir, "..", "sign-%d" % os.getpid())
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+        self.addCleanup(lambda: [os.remove(f) for f in (key, key + ".pub") if os.path.exists(f)])
+        for k, v in (("gpg.format", "ssh"), ("user.signingkey", key + ".pub"), ("log.showSignature", "true")):
+            self.r.git("config", k, v)
+        with open(os.path.join(self.r.dir, "f.txt"), "w") as fh:
+            fh.write("/home/alyx/x\n")
+        self.r.git("add", "f.txt")
+        self.r.git("commit", "-q", "-S", "-m", "signed")
+        self.assertIn("sshsig", self.r.git("cat-file", "commit", "HEAD").lower().replace(" ", "").replace("-", ""))
+        for args in (("--commit", "HEAD"), ("--commits", self.base + "..HEAD")):
+            code, out = self.r.scan(*args)
+            self.assertEqual(code, 1, out)
+            self.assertIn("home-path", out)
+
+    def test_hostile_diff_config_does_not_hide_added_lines(self):
+        for k, v in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.dstPrefix", "zz/")):
+            self.r.git("config", k, v)
+        with open(os.path.join(self.r.dir, "b"), "w") as fh:
+            fh.write("/home/alyx/x\n")
+        self.r.git("add", "b")
+        code, out = self.r.scan("--staged")
+        self.assertEqual(code, 1, out)
+        self.r.git("commit", "-q", "-m", "c")
+        code, out = self.r.scan("--net", self.base, "HEAD")
+        self.assertEqual(code, 1, out)
+
+    def test_empty_file_name_and_merge_only_name_are_scanned(self):
+        self.r.commit({"QuietBox42.flag": ""})
+        code, out = self.r.scan("--commit", "HEAD", env=self.TOK)
+        self.assertEqual(code, 1, out)
+        merge = self._merge(resolve={"zeduser-notes.txt": "fine\n"})
+        code, out = self.r.scan("--commit", merge, env=self.TOK)
+        self.assertEqual(code, 1, out)
+        self.assertIn("file name", out)
+
+    def test_binary_introduced_by_a_merge_is_scanned(self):
+        merge = self._merge(resolve={})
+        self.r.git("reset", "-q", "--hard", "HEAD~1")
+        self.r.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        with open(os.path.join(self.r.dir, "o.bin"), "wb") as fh:
+            fh.write(b"\x7fELF\0\0/home/alyx/build\0")
+        self.r.git("add", "o.bin")
+        self.r.git("commit", "-q", "-m", "merge with object")
+        code, out = self.r.scan("--commit", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("(binary)", out)
+
+    def test_token_straddling_the_excerpt_limit_is_redacted(self):
+        self.r.commit({"f.txt": "/home/" + "a" * 70 + "quietbox42/x\n"})
+        code, out = self.r.scan("--commit", "HEAD", env=self.TOK)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("quiet", out.lower())
+
     def test_submodule_entry_is_skipped(self):
         self.r.git("update-index", "--add", "--cacheinfo", "160000," + self.base + ",vendor/sub")
         self.r.git("commit", "-q", "-m", "add gitlink")

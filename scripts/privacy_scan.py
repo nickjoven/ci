@@ -100,7 +100,12 @@ class GitError(Exception):
 def git(*args, check=True, stdin=None):
     """Run git, return stdout as bytes."""
     proc = subprocess.run(
-        ("git", "-c", "core.quotePath=false") + args,
+        # Pin every setting that could change the output this script parses:
+        # a signature block ahead of the format (log.showSignature) once made a
+        # signed commit look like a merge, and its content went unscanned.
+        ("git", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+         "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+         "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/") + args,
         input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if check and proc.returncode != 0:
@@ -144,7 +149,7 @@ class Scanner:
         return re.sub(r"[\x00-\x1f\x7f]", "?", text)
 
     def add(self, level, rule, where, excerpt, key=None):
-        where, excerpt = self.clean(where), self.clean(excerpt)
+        where, excerpt = self.clean(where), self.clean(excerpt)[:80]
         k = (rule, key if key is not None else where, excerpt)
         if k in self._seen:
             return
@@ -162,7 +167,7 @@ class Scanner:
             for m in pat.finditer(line):
                 if vet and placeholder(m.group(1)):
                     continue
-                self.add(level, rule, where, m.group(0)[:80], key)
+                self.add(level, rule, where, m.group(0), key)
         if self.deny is not None and self.deny.search(line):
             # Never echo a denylisted token: CI logs of a public repo are public.
             self.add("block", "denylist", where, "<denylisted token>", key)
@@ -273,9 +278,11 @@ class Scanner:
     def scan_commit(self, sha):
         """Identity, message and added content of one commit, merge or not."""
         short = sha[:9]
-        meta = git("show", "-s", "--format=%P%x00%an%x00%ae%x00%cn%x00%ce%x00%B", sha).decode("utf-8", "replace")
-        parents, an, ae, cn, ce, body = (meta.split("\0", 5) + [""] * 6)[:6]
-        nparents = len(parents.split())
+        meta = git("show", "-s", "--no-show-signature",
+                   "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha).decode("utf-8", "replace")
+        an, ae, cn, ce, body = (meta.split("\0", 4) + [""] * 5)[:5]
+        # rev-list is plumbing: "<sha> <parent>..." and nothing else.
+        nparents = len(git("rev-list", "--parents", "--no-walk", sha).decode().split()) - 1
         self.check_email(ae, "commit %s author" % short)
         self.check_email(ce, "commit %s committer" % short)
         for who, name in (("author", an), ("committer", cn)):
@@ -290,6 +297,16 @@ class Scanner:
             patch = git("diff-tree", "--cc", "-U0", "-r", "--no-commit-id", "--no-color",
                         "--no-ext-diff", "--no-textconv", sha)
             self.scan_combined(patch, nparents, origin="%s:" % short)
+            names = git("diff-tree", "--cc", "--name-only", "-r", "-z", "--no-commit-id", sha)
+            for raw in names.split(b"\0"):
+                if not raw:
+                    continue
+                path = raw.decode("utf-8", "replace")
+                self.scan_name(path, "%s:" % short)
+                spec = "%s:%s" % (sha, path)
+                head = git("cat-file", "blob", spec, check=False)[:8192]
+                if b"\0" in head and not self.path_exempt(path):
+                    self.scan_object(spec, "%s:%s" % (short, path))
             return
         patch = git("diff-tree", "-p", "-U0", "-r", "--root", "--no-commit-id", "--no-color",
                     "--no-ext-diff", "--no-textconv", "--no-renames", sha)
@@ -299,11 +316,12 @@ class Scanner:
                    "--diff-filter=ACMR", "--numstat", "-z", sha)
         for entry in stat.split(b"\0"):
             parts = entry.split(b"\t", 2)
-            if len(parts) == 3 and parts[0] == b"-":
-                path = parts[2].decode("utf-8", "replace")
-                self.scan_name(path, "%s:" % short)
-                if not self.path_exempt(path):
-                    self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
+            if len(parts) != 3:
+                continue
+            path = parts[2].decode("utf-8", "replace")
+            self.scan_name(path, "%s:" % short)      # empty files have no patch header
+            if parts[0] == b"-" and not self.path_exempt(path):
+                self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
 
     def scan_object(self, spec, label):
         size = git("cat-file", "-s", spec, check=False).strip()
