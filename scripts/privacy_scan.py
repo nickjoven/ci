@@ -103,7 +103,9 @@ def git(*args, check=True, stdin=None):
         # Pin every setting that could change the output this script parses:
         # a signature block ahead of the format (log.showSignature) once made a
         # signed commit look like a merge, and its content went unscanned.
-        ("git", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+        # --no-replace-objects: a push sends the real object, so scan the real
+        # object, not whatever refs/replace says stands in for it.
+        ("git", "--no-replace-objects", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
          "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
          "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/") + args,
         input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -114,7 +116,7 @@ def git(*args, check=True, stdin=None):
 
 
 def have_commit(sha):
-    return subprocess.call(("git", "cat-file", "-e", sha + "^{commit}"),
+    return subprocess.call(("git", "--no-replace-objects", "cat-file", "-e", sha + "^{commit}"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
 
@@ -238,6 +240,7 @@ class Scanner:
         diff from `diff-tree --cc -U0`): conflict resolutions and anything
         slipped into the merge itself."""
         path, header, lineno = None, False, 0
+        with_hunks = set()
         marker = b"@" * (nparents + 1) + b" "
         for raw in patch.split(b"\n"):
             if raw.startswith(b"diff --cc ") or raw.startswith(b"diff --combined "):
@@ -250,6 +253,8 @@ class Scanner:
                 header = False
                 m = re.search(rb" \+(\d+)", raw)
                 lineno = int(m.group(1)) if m else 0
+                if path is not None:
+                    with_hunks.add(path)
                 continue
             if header or path is None or len(raw) < nparents:
                 continue
@@ -260,6 +265,7 @@ class Scanner:
                 line = raw[nparents:].decode("utf-8", "replace")
                 self.scan_line(line, "%s%s:%d" % (origin, path, lineno), key=(path, line))
             lineno += 1
+        return with_hunks
 
     # -- commits -----------------------------------------------------------
     def check_email(self, email, where):
@@ -296,17 +302,17 @@ class Scanner:
             # only what the merge itself introduces.
             patch = git("diff-tree", "--cc", "-U0", "-r", "--no-commit-id", "--no-color",
                         "--no-ext-diff", "--no-textconv", sha)
-            self.scan_combined(patch, nparents, origin="%s:" % short)
+            textual = self.scan_combined(patch, nparents, origin="%s:" % short)
             names = git("diff-tree", "--cc", "--name-only", "-r", "-z", "--no-commit-id", sha)
             for raw in names.split(b"\0"):
                 if not raw:
                     continue
                 path = raw.decode("utf-8", "replace")
                 self.scan_name(path, "%s:" % short)
-                spec = "%s:%s" % (sha, path)
-                head = git("cat-file", "blob", spec, check=False)[:8192]
-                if b"\0" in head and not self.path_exempt(path):
-                    self.scan_object(spec, "%s:%s" % (short, path))
+                # No text hunks means git would not diff it (binary content,
+                # or a -diff attribute): scan the merged file whole.
+                if path not in textual and not self.path_exempt(path):
+                    self.scan_object("%s:%s" % (sha, path), "%s:%s" % (short, path))
             return
         patch = git("diff-tree", "-p", "-U0", "-r", "--root", "--no-commit-id", "--no-color",
                     "--no-ext-diff", "--no-textconv", "--no-renames", sha)
@@ -374,8 +380,27 @@ class Scanner:
         self.scan_patch(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
                             "--no-textconv", "--no-renames"))
 
+    @staticmethod
+    def remote_tips(remote):
+        """Commits the remote holds right now that also exist here, or None
+        when it cannot be asked. Remote-tracking refs only say what the remote
+        held at the last fetch: after a history rewrite on the remote they
+        still vouch for the old commits, and a push from a stale clone would
+        put those back unscanned."""
+        try:
+            proc = subprocess.run(("git", "ls-remote", "--heads", "--tags", remote),
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if proc.returncode != 0:
+            return None
+        shas = {ln.split()[0].decode() for ln in proc.stdout.splitlines() if ln.split()}
+        return sorted(sha for sha in shas if have_commit(sha))
+
     def scan_pre_push(self, remote, lines):
         total = 0
+        tips = None if os.environ.get("PRIVACY_OFFLINE") else self.remote_tips(remote)
+        published = ["--remotes=%s" % remote] if tips is None else tips
         for line in lines:
             parts = line.split()
             if len(parts) != 4:
@@ -383,7 +408,7 @@ class Scanner:
             _lref, lsha, _rref, rsha = parts
             if lsha == ZERO:
                 continue                      # deleting a remote ref publishes nothing
-            new_only = [lsha, "--not", "--remotes=%s" % remote]
+            new_only = [lsha, "--not"] + published
             revargs = new_only
             # A remote tip we do not have locally (not fetched, or about to be
             # overwritten) cannot bound the range; fall back to "not on the remote".

@@ -112,8 +112,10 @@ commit identities or file names.
 
 Known limits: on a push with nothing to bound the range (a new branch, a
 rewritten history) CI checks the tip commit and the whole tree, not every
-commit; the local hook has no such gap, because it knows what the remote
-already has. Text in encodings other than UTF-8 and UTF-16 is not seen.
+commit; the local hook has no such gap, because it asks the remote what it
+holds at that moment (remote-tracking refs would only say what it held at the
+last fetch, and after a history rewrite they vouch for commits that are gone).
+Text in encodings other than UTF-8 and UTF-16 is not seen.
 
 ```bash
 python3 scripts/privacy_scan.py --tree HEAD                 # everything in the tree

@@ -405,10 +405,25 @@ class ReviewRegressions(Base):
         self.assertIn("(binary)", out)
 
     def test_token_straddling_the_excerpt_limit_is_redacted(self):
-        self.r.commit({"f.txt": "/home/" + "a" * 70 + "quietbox42/x\n"})
+        self.r.commit({"f.txt": "/home/" + "a" * 71 + "quietbox42/x\n"})
         code, out = self.r.scan("--commit", "HEAD", env=self.TOK)
         self.assertEqual(code, 1, out)
-        self.assertNotIn("quiet", out.lower())
+        self.assertNotIn("qui", out.lower().replace("requi", ""))
+
+    def test_replace_ref_does_not_stand_in_for_the_pushed_commit(self):
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
+        self.r.git("reset", "-q", "--hard", self.base)
+        clean = self.r.commit({"f.txt": "fine\n"})
+        self.r.git("replace", dirty, clean)
+        code, out = self.r.scan("--commit", dirty)
+        self.assertEqual(code, 1, out)
+
+    def test_merge_text_in_a_file_marked_no_diff_is_scanned(self):
+        self.r.commit({".gitattributes": "*.dat -diff\n"})
+        merge = self._merge(resolve={"notes.dat": "/home/alyx/x\n"})
+        code, out = self.r.scan("--commit", merge)
+        self.assertEqual(code, 1, out)
+        self.assertIn("notes.dat", out)
 
     def test_submodule_entry_is_skipped(self):
         self.r.git("update-index", "--add", "--cacheinfo", "160000," + self.base + ",vendor/sub")
@@ -449,6 +464,21 @@ class PrePush(Base):
         line = "refs/heads/main %s refs/heads/main %s\n" % (tip, self.base)
         code, out = self.r.scan("--pre-push", "origin", stdin=line)
         self.assertEqual(code, 1, out)
+
+    def test_stale_tracking_ref_does_not_vouch_for_a_scrubbed_commit(self):
+        """The remote was rewritten; this clone has not fetched since."""
+        dirty = self.r.commit({"f.txt": "/home/alyx/x\n"})
+        self.r.git("push", "-q", "origin", "main")           # origin/main now vouches for it
+        subprocess.run(["git", "-C", self._rt.name, "update-ref", "refs/heads/main", self.base], check=True)
+        self.r.git("checkout", "-q", "-b", "topic")
+        tip = self.r.commit({"g.txt": "fine\n"})
+        line = "refs/heads/topic %s refs/heads/topic %s\n" % (tip, self.ZERO)
+        code, out = self.r.scan("--pre-push", "origin", stdin=line)
+        self.assertEqual(code, 1, out)
+        self.assertIn(dirty[:9], out)
+        # Without asking the remote, the stale ref is all there is to go on.
+        code, out = self.r.scan("--pre-push", "origin", stdin=line, env={"PRIVACY_OFFLINE": "1"})
+        self.assertEqual(code, 0, out)
 
     def test_update_scans_the_new_range(self):
         tip = self.r.commit({"f.txt": "fine\n"})
